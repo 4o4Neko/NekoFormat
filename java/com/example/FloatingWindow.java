@@ -20,6 +20,7 @@ import java.io.FileOutputStream;
 import java.io.PrintWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.util.HashMap;
 
 public class FloatingWindow {
 
@@ -78,11 +79,49 @@ public class FloatingWindow {
         }
     }
 
+    /**
+     * 把 Settings.Global/System/Secure 的 NameValueCache.mValues 替换成"全命中"的 Map。
+     * 这样 anyKey -> "0" 直接返回，不会走 ContentProvider（我们进程没在 AMS 注册，走不了）。
+     * 该 ROM 的 FontSymbolUtils.updateSymbolEngineSwitch 会在 View.<init> 里读 Settings.Global，
+     * 不 hack 的话 View 构造会抛 SecurityException。
+     */
+    private static void hackSettingsCache(String settingsClassName) {
+        try {
+            Class<?> cls = Class.forName(settingsClassName);
+            Field nvcField = cls.getDeclaredField("sNameValueCache");
+            nvcField.setAccessible(true);
+            Object cache = nvcField.get(null);
+            if (cache == null) {
+                log("hack " + settingsClassName + ": sNameValueCache is null");
+                return;
+            }
+
+            Field valuesField = cache.getClass().getDeclaredField("mValues");
+            valuesField.setAccessible(true);
+
+            HashMap<String, String> allHit = new HashMap<String, String>() {
+                @Override public String get(Object key) { return "0"; }
+                @Override public boolean containsKey(Object key) { return true; }
+            };
+
+            valuesField.set(cache, allHit);
+            log("hacked " + settingsClassName);
+        } catch (Throwable t) {
+            log("hack " + settingsClassName + " failed: " + t);
+            logErr(t);
+        }
+    }
+
+    private static void hackAllSettings() {
+        hackSettingsCache("android.provider.Settings$Global");
+        hackSettingsCache("android.provider.Settings$System");
+        hackSettingsCache("android.provider.Settings$Secure");
+    }
+
     private static Context obtainSystemContext() throws Exception {
         Class<?> atCls = Class.forName("android.app.ActivityThread");
         Object at = null;
 
-        // 1) 已存在的 ActivityThread
         try {
             at = atCls.getMethod("currentActivityThread").invoke(null);
             log("currentActivityThread=" + at);
@@ -90,7 +129,6 @@ public class FloatingWindow {
             log("currentActivityThread failed: " + t);
         }
 
-        // 2) systemMain
         if (at == null) {
             try {
                 at = atCls.getMethod("systemMain").invoke(null);
@@ -100,7 +138,6 @@ public class FloatingWindow {
             }
         }
 
-        // 3) 手动 new
         if (at == null) {
             try {
                 Constructor<?> ctor = atCls.getDeclaredConstructor();
@@ -116,7 +153,6 @@ public class FloatingWindow {
 
         Context ctx = null;
 
-        // 1) at.getSystemContext()
         try {
             ctx = (Context) atCls.getMethod("getSystemContext").invoke(at);
             log("ctx via getSystemContext=" + ctx);
@@ -124,7 +160,6 @@ public class FloatingWindow {
             log("getSystemContext failed: " + t);
         }
 
-        // 2) ContextImpl.createSystemContext(at)
         if (ctx == null) {
             try {
                 Class<?> ciCls = Class.forName("android.app.ContextImpl");
@@ -135,7 +170,6 @@ public class FloatingWindow {
             }
         }
 
-        // 3) AppGlobals.getInitialApplication
         if (ctx == null) {
             try {
                 Class<?> agCls = Class.forName("android.app.AppGlobals");
@@ -216,12 +250,25 @@ public class FloatingWindow {
         final Context ctx = obtainSystemContext();
         log("got ctx=" + ctx);
 
+        // 关键：绕过 View.<init> 里 FontSymbolUtils 的 Settings.Global.getInt → ContentProvider
+        log("hacking Settings cache...");
+        hackAllSettings();
+
+        // 验证 hack 是否生效
+        try {
+            int test = android.provider.Settings.Global.getInt(
+                    ctx.getContentResolver(), "fake.test.key", -1);
+            log("Settings.Global test=" + test + " (expect 0)");
+        } catch (Throwable t) {
+            log("Settings.Global test failed: " + t);
+        }
+
         final WindowManager wm =
                 (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
         log("wm=" + wm);
         if (wm == null) throw new RuntimeException("WindowManager is null");
 
-        // ===== UI 构建 =====
+        // ===== UI =====
         final LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
 

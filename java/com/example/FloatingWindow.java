@@ -20,6 +20,7 @@ import java.io.FileOutputStream;
 import java.io.PrintWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.HashMap;
 
 public class FloatingWindow {
@@ -44,8 +45,11 @@ public class FloatingWindow {
     private static MediaPlayer sAudioPlayer;
     private static FileInputStream sAudioFis;
 
-    // 静态嵌套类（不是匿名），避开 d8 8.2.2-dev 处理匿名 HashMap 子类时的 NPE。
-    // 也不带泛型参数，避开 signature attribute 相关的 String.length() NPE。
+    /**
+     * 伪造的 Map。get() 永远返回 "0"，containsKey() 永远 true。
+     * 通过 Unsafe 强写入 mValues（类型是 android.util.ArrayMap），绕过 Field.set 的类型检查。
+     * 命名静态类 + raw type → 避开 d8 8.2.2-dev 处理匿名泛型类的 NPE。
+     */
     private static class AllHitMap extends HashMap {
         @Override public Object get(Object key) { return "0"; }
         @Override public boolean containsKey(Object key) { return true; }
@@ -97,10 +101,40 @@ public class FloatingWindow {
                 return;
             }
 
-            Field valuesField = cache.getClass().getDeclaredField("mValues");
+            Class<?> cacheCls = cache.getClass();
+            Field valuesField = cacheCls.getDeclaredField("mValues");
             valuesField.setAccessible(true);
-            valuesField.set(cache, new AllHitMap());
-            log("hacked " + settingsClassName);
+            Field genField = cacheCls.getDeclaredField("mGeneration");
+            genField.setAccessible(true);
+
+            log("hack " + settingsClassName
+                    + ": mValues type=" + valuesField.getType().getName()
+                    + ", mGeneration type=" + genField.getType().getName());
+
+            // 1) mGeneration = 0（普通 int 字段，直接 setInt）
+            try {
+                genField.setInt(cache, 0);
+                log("set " + settingsClassName + " mGeneration=0");
+            } catch (Throwable t) {
+                log("set mGeneration failed: " + t);
+            }
+
+            // 2) mValues = AllHitMap（类型是 ArrayMap，用 Unsafe 强写）
+            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+            Field theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
+            theUnsafeField.setAccessible(true);
+            Object unsafe = theUnsafeField.get(null);
+
+            Method objectFieldOffset = unsafeClass.getMethod(
+                    "objectFieldOffset", Field.class);
+            long valuesOffset =
+                    ((Long) objectFieldOffset.invoke(unsafe, valuesField)).longValue();
+
+            Method putObject = unsafeClass.getMethod(
+                    "putObject", Object.class, long.class, Object.class);
+            putObject.invoke(unsafe, cache, Long.valueOf(valuesOffset), new AllHitMap());
+
+            log("hacked " + settingsClassName + " via Unsafe");
         } catch (Throwable t) {
             log("hack " + settingsClassName + " failed: " + t);
             logErr(t);

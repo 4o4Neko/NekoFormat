@@ -22,6 +22,7 @@ import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.HashMap;
+import java.util.Map;
 
 public class FloatingWindow {
 
@@ -45,15 +46,12 @@ public class FloatingWindow {
     private static MediaPlayer sAudioPlayer;
     private static FileInputStream sAudioFis;
 
-    /**
-     * 伪造的 Map。get() 永远返回 "0"，containsKey() 永远 true。
-     * 通过 Unsafe 强写入 mValues（类型是 android.util.ArrayMap），绕过 Field.set 的类型检查。
-     * 命名静态类 + raw type → 避开 d8 8.2.2-dev 处理匿名泛型类的 NPE。
-     */
     private static class AllHitMap extends HashMap {
         @Override public Object get(Object key) { return "0"; }
         @Override public boolean containsKey(Object key) { return true; }
     }
+
+    private static Object sUnsafe;
 
     private static void log(String msg) {
         String line = System.currentTimeMillis() + " [FW:" + VERSION + "] " + msg + "\n";
@@ -90,6 +88,26 @@ public class FloatingWindow {
         }
     }
 
+    private static Object getUnsafe() throws Exception {
+        if (sUnsafe != null) return sUnsafe;
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Field theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
+        theUnsafeField.setAccessible(true);
+        sUnsafe = theUnsafeField.get(null);
+        return sUnsafe;
+    }
+
+    private static void unsafeWriteObject(Object target, Field field, Object value)
+            throws Exception {
+        Object u = getUnsafe();
+        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
+        Method objectFieldOffset = unsafeClass.getMethod("objectFieldOffset", Field.class);
+        long offset = ((Long) objectFieldOffset.invoke(u, field)).longValue();
+        Method putObject =
+                unsafeClass.getMethod("putObject", Object.class, long.class, Object.class);
+        putObject.invoke(u, target, Long.valueOf(offset), value);
+    }
+
     private static void hackSettingsCache(String settingsClassName) {
         try {
             Class<?> cls = Class.forName(settingsClassName);
@@ -102,38 +120,60 @@ public class FloatingWindow {
             }
 
             Class<?> cacheCls = cache.getClass();
-            Field valuesField = cacheCls.getDeclaredField("mValues");
-            valuesField.setAccessible(true);
-            Field genField = cacheCls.getDeclaredField("mGeneration");
-            genField.setAccessible(true);
+            Field[] fields = cacheCls.getDeclaredFields();
 
-            log("hack " + settingsClassName
-                    + ": mValues type=" + valuesField.getType().getName()
-                    + ", mGeneration type=" + genField.getType().getName());
-
-            // 1) mGeneration = 0（普通 int 字段，直接 setInt）
-            try {
-                genField.setInt(cache, 0);
-                log("set " + settingsClassName + " mGeneration=0");
-            } catch (Throwable t) {
-                log("set mGeneration failed: " + t);
+            // 1) 打印字段清单（方便后续排查 / 应对 ROM 差异）
+            log("  " + settingsClassName + " fields: " + fields.length);
+            for (Field f : fields) {
+                log("    " + f.getName() + " : " + f.getType().getSimpleName());
             }
 
-            // 2) mValues = AllHitMap（类型是 ArrayMap，用 Unsafe 强写）
-            Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-            Field theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
-            theUnsafeField.setAccessible(true);
-            Object unsafe = theUnsafeField.get(null);
+            // 2) 遍历处理 generation 相关字段（不做字段名硬编码）
+            for (Field f : fields) {
+                String name = f.getName().toLowerCase();
+                if (!name.contains("generation") && !name.contains("tracker")) continue;
 
-            Method objectFieldOffset = unsafeClass.getMethod(
-                    "objectFieldOffset", Field.class);
-            long valuesOffset =
-                    ((Long) objectFieldOffset.invoke(unsafe, valuesField)).longValue();
+                f.setAccessible(true);
+                Class<?> t = f.getType();
+                try {
+                    if (!t.isPrimitive()) {
+                        f.set(cache, null);
+                        log("set " + f.getName() + "=null");
+                    } else if (t == int.class) {
+                        f.setInt(cache, -1);
+                        log("set " + f.getName() + "=-1");
+                    } else if (t == long.class) {
+                        f.setLong(cache, -1L);
+                        log("set " + f.getName() + "=-1L");
+                    } else if (t == boolean.class) {
+                        f.setBoolean(cache, false);
+                        log("set " + f.getName() + "=false");
+                    }
+                } catch (Throwable ex) {
+                    log("set " + f.getName() + " failed: " + ex);
+                }
+            }
 
-            Method putObject = unsafeClass.getMethod(
-                    "putObject", Object.class, long.class, Object.class);
-            putObject.invoke(unsafe, cache, Long.valueOf(valuesOffset), new AllHitMap());
+            // 3) 打印现有 mValues 里已有的 key（信息用）
+            Field valuesField = cacheCls.getDeclaredField("mValues");
+            valuesField.setAccessible(true);
+            try {
+                Object existing = valuesField.get(cache);
+                if (existing instanceof Map) {
+                    Map<?, ?> m = (Map<?, ?>) existing;
+                    log("  existing mValues keys: " + m.size());
+                    int n = 0;
+                    for (Object k : m.keySet()) {
+                        log("    " + k);
+                        if (++n >= 15) { log("    ..."); break; }
+                    }
+                }
+            } catch (Throwable ex) {
+                log("read existing mValues failed: " + ex);
+            }
 
+            // 4) Unsafe 强写 mValues = AllHitMap（绕过 ArrayMap / HashMap 类型检查）
+            unsafeWriteObject(cache, valuesField, new AllHitMap());
             log("hacked " + settingsClassName + " via Unsafe");
         } catch (Throwable t) {
             log("hack " + settingsClassName + " failed: " + t);

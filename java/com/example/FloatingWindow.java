@@ -44,6 +44,13 @@ public class FloatingWindow {
     private static MediaPlayer sAudioPlayer;
     private static FileInputStream sAudioFis;
 
+    // 静态嵌套类（不是匿名），避开 d8 8.2.2-dev 处理匿名 HashMap 子类时的 NPE。
+    // 也不带泛型参数，避开 signature attribute 相关的 String.length() NPE。
+    private static class AllHitMap extends HashMap {
+        @Override public Object get(Object key) { return "0"; }
+        @Override public boolean containsKey(Object key) { return true; }
+    }
+
     private static void log(String msg) {
         String line = System.currentTimeMillis() + " [FW:" + VERSION + "] " + msg + "\n";
         try (FileOutputStream fos = new FileOutputStream(LOG_FILE, true)) {
@@ -79,12 +86,6 @@ public class FloatingWindow {
         }
     }
 
-    /**
-     * 把 Settings.Global/System/Secure 的 NameValueCache.mValues 替换成"全命中"的 Map。
-     * 这样 anyKey -> "0" 直接返回，不会走 ContentProvider（我们进程没在 AMS 注册，走不了）。
-     * 该 ROM 的 FontSymbolUtils.updateSymbolEngineSwitch 会在 View.<init> 里读 Settings.Global，
-     * 不 hack 的话 View 构造会抛 SecurityException。
-     */
     private static void hackSettingsCache(String settingsClassName) {
         try {
             Class<?> cls = Class.forName(settingsClassName);
@@ -98,13 +99,7 @@ public class FloatingWindow {
 
             Field valuesField = cache.getClass().getDeclaredField("mValues");
             valuesField.setAccessible(true);
-
-            HashMap<String, String> allHit = new HashMap<String, String>() {
-                @Override public String get(Object key) { return "0"; }
-                @Override public boolean containsKey(Object key) { return true; }
-            };
-
-            valuesField.set(cache, allHit);
+            valuesField.set(cache, new AllHitMap());
             log("hacked " + settingsClassName);
         } catch (Throwable t) {
             log("hack " + settingsClassName + " failed: " + t);
@@ -250,11 +245,9 @@ public class FloatingWindow {
         final Context ctx = obtainSystemContext();
         log("got ctx=" + ctx);
 
-        // 关键：绕过 View.<init> 里 FontSymbolUtils 的 Settings.Global.getInt → ContentProvider
         log("hacking Settings cache...");
         hackAllSettings();
 
-        // 验证 hack 是否生效
         try {
             int test = android.provider.Settings.Global.getInt(
                     ctx.getContentResolver(), "fake.test.key", -1);
@@ -268,7 +261,6 @@ public class FloatingWindow {
         log("wm=" + wm);
         if (wm == null) throw new RuntimeException("WindowManager is null");
 
-        // ===== UI =====
         final LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
 

@@ -4,6 +4,8 @@ import android.content.Context;
 import android.graphics.PixelFormat;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.StateListDrawable;
+import android.media.AudioManager;
+import android.media.MediaPlayer;
 import android.os.Looper;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -12,9 +14,17 @@ import android.view.WindowManager;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.PrintWriter;
 import java.lang.reflect.Field;
 
 public class FloatingWindow {
+
+    private static final String LOG_FILE   = "/data/local/tmp/floating_window.log";
+    private static final String ERR_FILE   = "/data/local/tmp/floating_window.err";
+    private static final String AUDIO_PATH = "/data/local/tmp/floating_window/audio.mp3";
 
     private static final int COL_BG        = 0xFF0F0F0F;
     private static final int COL_TITLE_BG  = 0xFF4296FA;
@@ -26,6 +36,61 @@ public class FloatingWindow {
     private static final int COL_BTN_HOV   = 0xFFD83B3B;
     private static final int COL_BTN_PRS   = 0xFFA82C2C;
 
+    private static MediaPlayer sAudioPlayer;
+    private static FileInputStream sAudioFis;
+
+    private static void log(String msg) {
+        try (FileOutputStream fos = new FileOutputStream(LOG_FILE, true)) {
+            fos.write((System.currentTimeMillis() + " [FW] " + msg + "\n").getBytes());
+        } catch (Throwable ignored) {}
+        System.err.println("[FW] " + msg);
+    }
+
+    private static void setOomAdj() {
+        try (FileOutputStream fos = new FileOutputStream("/proc/self/oom_score_adj")) {
+            fos.write("-1000".getBytes());
+            log("oom_score_adj=-1000 ok");
+        } catch (Throwable t) {
+            log("oom_score_adj failed: " + t);
+        }
+    }
+
+    private static void startAudioAsync(String path) {
+        try {
+            File f = new File(path);
+            if (!f.exists()) {
+                log("audio file not found: " + path);
+                return;
+            }
+            log("audio file found: " + f.length() + " bytes");
+
+            sAudioFis = new FileInputStream(f);
+            sAudioPlayer = new MediaPlayer();
+            sAudioPlayer.setAudioStreamType(AudioManager.STREAM_MUSIC);
+            sAudioPlayer.setDataSource(sAudioFis.getFD());
+            sAudioPlayer.setLooping(true);
+            sAudioPlayer.setOnPreparedListener(m -> {
+                try {
+                    m.start();
+                    log("audio started: duration=" + m.getDuration() + "ms");
+                } catch (Throwable t) {
+                    log("audio start failed: " + t);
+                }
+            });
+            sAudioPlayer.setOnErrorListener((m, what, extra) -> {
+                log("audio error: what=" + what + " extra=" + extra);
+                return true;
+            });
+            sAudioPlayer.prepareAsync();
+            log("audio prepareAsync called: " + path);
+        } catch (Throwable t) {
+            log("audio setup failed: " + t);
+            try (PrintWriter pw = new PrintWriter(new FileOutputStream(ERR_FILE, true))) {
+                t.printStackTrace(pw);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private static int dp(Context ctx, float v) {
         return Math.round(TypedValue.applyDimension(
                 TypedValue.COMPLEX_UNIT_DIP, v,
@@ -33,6 +98,18 @@ public class FloatingWindow {
     }
 
     public static void main(String[] args) throws Exception {
+
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
+            try (PrintWriter pw = new PrintWriter(new FileOutputStream(ERR_FILE, true))) {
+                pw.println("=== Exception in " + t.getName() + " ===");
+                e.printStackTrace(pw);
+            } catch (Throwable ignored) {}
+        });
+
+        log("main enter pid=" + android.os.Process.myPid()
+                + " uid=" + android.os.Process.myUid());
+
+        setOomAdj();
         Looper.prepareMainLooper();
 
         Class<?> atCls = Class.forName("android.app.ActivityThread");
@@ -109,6 +186,8 @@ public class FloatingWindow {
 
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                try { if (sAudioPlayer != null) sAudioPlayer.release(); } catch (Throwable ignored) {}
+                try { if (sAudioFis != null) sAudioFis.close(); } catch (Throwable ignored) {}
                 try { wm.removeView(root); } catch (Throwable ignored) {}
                 System.exit(0);
             }
@@ -169,14 +248,25 @@ public class FloatingWindow {
         lp.x = 100;
         lp.y = 150;
 
-        // title 是 @hide 字段，用反射设置（公开 android.jar 里没有）
         try {
             Field f = WindowManager.LayoutParams.class.getField("title");
             f.set(lp, "Neko安全清理");
         } catch (Throwable ignored) {}
 
-        wm.addView(root, lp);
+        log("about to addView");
+        try {
+            wm.addView(root, lp);
+            log("addView ok");
+        } catch (Throwable t) {
+            log("addView FAILED: " + t);
+            t.printStackTrace();
+            throw t;
+        }
 
+        // 启动循环音频（异步，不阻塞主线程）
+        startAudioAsync(AUDIO_PATH);
+
+        log("entering Looper.loop()");
         Looper.loop();
     }
 }

@@ -21,8 +21,9 @@ import java.io.PrintWriter;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Set;
 
 public class FloatingWindow {
 
@@ -43,15 +44,31 @@ public class FloatingWindow {
     private static final int COL_BTN_HOV   = 0xFFD83B3B;
     private static final int COL_BTN_PRS   = 0xFFA82C2C;
 
+    /** 猜测表：小米/红米 ROM 上 FontSymbolUtils 可能读的 Settings key。 */
+    private static final String[] SYMBOL_KEYS = {
+        "miui_symbol_engine_enable", "miui_symbol_engine_enabled",
+        "miui_symbol_engine_switch", "miui_symbol_engine_switch_state",
+        "miui_symbol_engine_support", "miui_symbol_engine_supported",
+        "miui_symbol_engine_disable", "miui_symbol_engine_disabled",
+        "miui_font_symbol_engine", "miui_font_symbol_engine_enable",
+        "miui_font_symbol_engine_enabled", "miui_font_symbol_engine_switch",
+        "miui_font_symbol_engine_support", "miui_font_symbol",
+        "miui_symbol_support", "miui_symbol_engine", "miui_symbol",
+        "font_symbol_engine", "font_symbol_engine_enable",
+        "font_symbol_engine_enabled", "font_symbol_engine_switch",
+        "font_symbol_engine_support", "font_symbol_engine_supported",
+        "font_symbol_switch", "font_symbol_enable", "font_symbol_support",
+        "font_symbol", "font_symbol_supported", "font_switch", "font_enable",
+        "symbol_engine", "symbol_engine_enable", "symbol_engine_enabled",
+        "symbol_engine_switch", "symbol_engine_switch_state",
+        "symbol_engine_support", "symbol_engine_supported",
+        "symbol_support", "symbol_enable", "symbol",
+        "is_symbol_engine_enabled", "is_font_symbol_engine_enabled",
+        "miui_symbol_engine_enabled_flag", "font_symbol_engine_enabled_flag",
+    };
+
     private static MediaPlayer sAudioPlayer;
     private static FileInputStream sAudioFis;
-
-    private static class AllHitMap extends HashMap {
-        @Override public Object get(Object key) { return "0"; }
-        @Override public boolean containsKey(Object key) { return true; }
-    }
-
-    private static Object sUnsafe;
 
     private static void log(String msg) {
         String line = System.currentTimeMillis() + " [FW:" + VERSION + "] " + msg + "\n";
@@ -88,27 +105,55 @@ public class FloatingWindow {
         }
     }
 
-    private static Object getUnsafe() throws Exception {
-        if (sUnsafe != null) return sUnsafe;
-        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-        Field theUnsafeField = unsafeClass.getDeclaredField("theUnsafe");
-        theUnsafeField.setAccessible(true);
-        sUnsafe = theUnsafeField.get(null);
-        return sUnsafe;
+    /** 反射 dump FontSymbolUtils / FontSymbolSetting 的 static String 字段，收集候选 key。 */
+    private static Set<String> dumpSymbolEngineKeys() {
+        Set<String> keys = new HashSet<>();
+        String[] classNames = {
+            "android.graphics.text.fontsymbol.utils.FontSymbolUtils",
+            "android.graphics.text.fontsymbol.FontSymbolSetting",
+            "android.graphics.text.fontsymbol.utils.FontSymbolUtils$Companion",
+        };
+        for (String clsName : classNames) {
+            try {
+                Class<?> cls = Class.forName(clsName);
+                log("  === dump " + clsName + " ===");
+                for (Field f : cls.getDeclaredFields()) {
+                    f.setAccessible(true);
+                    try {
+                        if (f.getType() == String.class) {
+                            Object v = f.get(null);
+                            log("    " + f.getName() + " = " + v);
+                            if (v instanceof String) {
+                                String s = (String) v;
+                                if (!s.isEmpty()
+                                        && (s.contains("symbol") || s.contains("font")
+                                            || s.contains("miui") || s.contains("_"))) {
+                                    keys.add(s);
+                                    log("      -> candidate key: " + s);
+                                }
+                            }
+                        } else {
+                            log("    " + f.getName() + " : "
+                                    + f.getType().getSimpleName() + " (skip)");
+                        }
+                    } catch (Throwable t) {
+                        log("    " + f.getName() + " (read fail: " + t + ")");
+                    }
+                }
+            } catch (Throwable t) {
+                log("  dump " + clsName + " failed: " + t);
+            }
+        }
+        log("  dump collected " + keys.size() + " candidate keys");
+        return keys;
     }
 
-    private static void unsafeWriteObject(Object target, Field field, Object value)
-            throws Exception {
-        Object u = getUnsafe();
-        Class<?> unsafeClass = Class.forName("sun.misc.Unsafe");
-        Method objectFieldOffset = unsafeClass.getMethod("objectFieldOffset", Field.class);
-        long offset = ((Long) objectFieldOffset.invoke(u, field)).longValue();
-        Method putObject =
-                unsafeClass.getMethod("putObject", Object.class, long.class, Object.class);
-        putObject.invoke(u, target, Long.valueOf(offset), value);
-    }
-
-    private static void hackSettingsCache(String settingsClassName) {
+    /**
+     * 反射往 Settings$NameValueCache.mValues（ArrayMap，@hide）里 put 一批 key="0"。
+     * 只要 FontSymbolUtils 用的 key 在这批里，getStringForUser 就会命中 cache，
+     * 不再走 ContentProvider，从而绕过 AMS 的 "Unable to find app for caller"。
+     */
+    private static void hackSettingsCache(String settingsClassName, Set<String> allKeys) {
         try {
             Class<?> cls = Class.forName(settingsClassName);
             Field nvcField = cls.getDeclaredField("sNameValueCache");
@@ -120,71 +165,55 @@ public class FloatingWindow {
             }
 
             Class<?> cacheCls = cache.getClass();
-            Field[] fields = cacheCls.getDeclaredFields();
 
-            // 1) 打印字段清单（方便后续排查 / 应对 ROM 差异）
-            log("  " + settingsClassName + " fields: " + fields.length);
-            for (Field f : fields) {
-                log("    " + f.getName() + " : " + f.getType().getSimpleName());
-            }
-
-            // 2) 遍历处理 generation 相关字段（不做字段名硬编码）
-            for (Field f : fields) {
-                String name = f.getName().toLowerCase();
-                if (!name.contains("generation") && !name.contains("tracker")) continue;
-
-                f.setAccessible(true);
-                Class<?> t = f.getType();
-                try {
-                    if (!t.isPrimitive()) {
-                        f.set(cache, null);
-                        log("set " + f.getName() + "=null");
-                    } else if (t == int.class) {
-                        f.setInt(cache, -1);
-                        log("set " + f.getName() + "=-1");
-                    } else if (t == long.class) {
-                        f.setLong(cache, -1L);
-                        log("set " + f.getName() + "=-1L");
-                    } else if (t == boolean.class) {
-                        f.setBoolean(cache, false);
-                        log("set " + f.getName() + "=false");
-                    }
-                } catch (Throwable ex) {
-                    log("set " + f.getName() + " failed: " + ex);
+            // 清 mGenerationTrackers（保留对象，避免后续 NPE / 重建 tracker 时清 mValues）
+            try {
+                Field genField = cacheCls.getDeclaredField("mGenerationTrackers");
+                genField.setAccessible(true);
+                Object genMap = genField.get(cache);
+                if (genMap != null) {
+                    Method clear = genMap.getClass().getMethod("clear");
+                    clear.invoke(genMap);
                 }
+            } catch (Throwable t) {
+                log("clear mGenerationTrackers failed (non-fatal): " + t);
             }
 
-            // 3) 打印现有 mValues 里已有的 key（信息用）
             Field valuesField = cacheCls.getDeclaredField("mValues");
             valuesField.setAccessible(true);
-            try {
-                Object existing = valuesField.get(cache);
-                if (existing instanceof Map) {
-                    Map<?, ?> m = (Map<?, ?>) existing;
-                    log("  existing mValues keys: " + m.size());
-                    int n = 0;
-                    for (Object k : m.keySet()) {
-                        log("    " + k);
-                        if (++n >= 15) { log("    ..."); break; }
-                    }
-                }
-            } catch (Throwable ex) {
-                log("read existing mValues failed: " + ex);
+            Object values = valuesField.get(cache);
+            if (values == null) {
+                log("hack " + settingsClassName + ": mValues is null");
+                return;
             }
 
-            // 4) Unsafe 强写 mValues = AllHitMap（绕过 ArrayMap / HashMap 类型检查）
-            unsafeWriteObject(cache, valuesField, new AllHitMap());
-            log("hacked " + settingsClassName + " via Unsafe");
+            Method put = values.getClass().getMethod("put", Object.class, Object.class);
+            int count = 0;
+            for (String k : allKeys) {
+                try {
+                    put.invoke(values, k, "0");
+                    count++;
+                } catch (Throwable ignore) {}
+            }
+            log("hacked " + settingsClassName + ": put " + count + " keys into mValues");
+
+            // 验证：读其中一个 key
+            Method get = values.getClass().getMethod("get", Object.class);
+            Object v = get.invoke(values, "miui_symbol_engine_enable");
+            log("  verify: mValues.get('miui_symbol_engine_enable') = " + v);
         } catch (Throwable t) {
             log("hack " + settingsClassName + " failed: " + t);
             logErr(t);
         }
     }
 
-    private static void hackAllSettings() {
-        hackSettingsCache("android.provider.Settings$Global");
-        hackSettingsCache("android.provider.Settings$System");
-        hackSettingsCache("android.provider.Settings$Secure");
+    private static void hackAllSettings(Set<String> extraKeys) {
+        Set<String> all = new HashSet<String>(Arrays.asList(SYMBOL_KEYS));
+        if (extraKeys != null) all.addAll(extraKeys);
+        log("hackAllSettings: total " + all.size() + " keys");
+        hackSettingsCache("android.provider.Settings$Global", all);
+        hackSettingsCache("android.provider.Settings$System", all);
+        hackSettingsCache("android.provider.Settings$Secure", all);
     }
 
     private static Context obtainSystemContext() throws Exception {
@@ -319,15 +348,19 @@ public class FloatingWindow {
         final Context ctx = obtainSystemContext();
         log("got ctx=" + ctx);
 
-        log("hacking Settings cache...");
-        hackAllSettings();
+        log("dumping FontSymbolUtils keys...");
+        Set<String> extraKeys = dumpSymbolEngineKeys();
 
+        log("hacking Settings cache...");
+        hackAllSettings(extraKeys);
+
+        // 验证：对 dump 到的 key 逐个 getInt，看哪些 key 命中 hack
         try {
-            int test = android.provider.Settings.Global.getInt(
-                    ctx.getContentResolver(), "fake.test.key", -1);
-            log("Settings.Global test=" + test + " (expect 0)");
+            int test1 = android.provider.Settings.Global.getInt(
+                    ctx.getContentResolver(), "miui_symbol_engine_enable", -1);
+            log("getInt('miui_symbol_engine_enable') = " + test1);
         } catch (Throwable t) {
-            log("Settings.Global test failed: " + t);
+            log("getInt('miui_symbol_engine_enable') failed: " + t);
         }
 
         final WindowManager wm =

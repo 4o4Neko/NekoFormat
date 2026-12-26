@@ -18,13 +18,17 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.PrintWriter;
+import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 
 public class FloatingWindow {
 
-    private static final String LOG_FILE   = "/data/local/tmp/floating_window.log";
-    private static final String ERR_FILE   = "/data/local/tmp/floating_window.err";
-    private static final String AUDIO_PATH = "/data/local/tmp/floating_window/audio.mp3";
+    public static final String VERSION = "__BUILD_TAG__";
+
+    private static final String WORK_DIR   = "/data/local/tmp/floating_window";
+    private static final String LOG_FILE   = WORK_DIR + "/floating_window.log";
+    private static final String ERR_FILE   = WORK_DIR + "/floating_window.err";
+    private static final String AUDIO_PATH = WORK_DIR + "/audio.mp3";
 
     private static final int COL_BG        = 0xFF0F0F0F;
     private static final int COL_TITLE_BG  = 0xFF4296FA;
@@ -40,10 +44,19 @@ public class FloatingWindow {
     private static FileInputStream sAudioFis;
 
     private static void log(String msg) {
+        String line = System.currentTimeMillis() + " [FW:" + VERSION + "] " + msg + "\n";
         try (FileOutputStream fos = new FileOutputStream(LOG_FILE, true)) {
-            fos.write((System.currentTimeMillis() + " [FW] " + msg + "\n").getBytes());
+            fos.write(line.getBytes("UTF-8"));
         } catch (Throwable ignored) {}
-        System.err.println("[FW] " + msg);
+        System.err.print(line);
+    }
+
+    private static void logErr(Throwable t) {
+        try (PrintWriter pw = new PrintWriter(new FileOutputStream(ERR_FILE, true))) {
+            pw.println("=== " + System.currentTimeMillis() + " version=" + VERSION + " ===");
+            t.printStackTrace(pw);
+        } catch (Throwable ignored) {}
+        log("ERR: " + t);
     }
 
     private static void setOomAdj() {
@@ -53,6 +66,88 @@ public class FloatingWindow {
         } catch (Throwable t) {
             log("oom_score_adj failed: " + t);
         }
+    }
+
+    private static int dp(Context ctx, float v) {
+        try {
+            return Math.round(TypedValue.applyDimension(
+                    TypedValue.COMPLEX_UNIT_DIP, v,
+                    ctx.getResources().getDisplayMetrics()));
+        } catch (Throwable t) {
+            return Math.round(v * 3);
+        }
+    }
+
+    private static Context obtainSystemContext() throws Exception {
+        Class<?> atCls = Class.forName("android.app.ActivityThread");
+        Object at = null;
+
+        // 1) 已存在的 ActivityThread
+        try {
+            at = atCls.getMethod("currentActivityThread").invoke(null);
+            log("currentActivityThread=" + at);
+        } catch (Throwable t) {
+            log("currentActivityThread failed: " + t);
+        }
+
+        // 2) systemMain
+        if (at == null) {
+            try {
+                at = atCls.getMethod("systemMain").invoke(null);
+                log("systemMain=" + at);
+            } catch (Throwable t) {
+                log("systemMain failed: " + t);
+            }
+        }
+
+        // 3) 手动 new
+        if (at == null) {
+            try {
+                Constructor<?> ctor = atCls.getDeclaredConstructor();
+                ctor.setAccessible(true);
+                at = ctor.newInstance();
+                log("manual ActivityThread=" + at);
+            } catch (Throwable t) {
+                log("manual ActivityThread failed: " + t);
+            }
+        }
+
+        if (at == null) throw new RuntimeException("no ActivityThread");
+
+        Context ctx = null;
+
+        // 1) at.getSystemContext()
+        try {
+            ctx = (Context) atCls.getMethod("getSystemContext").invoke(at);
+            log("ctx via getSystemContext=" + ctx);
+        } catch (Throwable t) {
+            log("getSystemContext failed: " + t);
+        }
+
+        // 2) ContextImpl.createSystemContext(at)
+        if (ctx == null) {
+            try {
+                Class<?> ciCls = Class.forName("android.app.ContextImpl");
+                ctx = (Context) ciCls.getMethod("createSystemContext", atCls).invoke(null, at);
+                log("ctx via createSystemContext=" + ctx);
+            } catch (Throwable t) {
+                log("createSystemContext failed: " + t);
+            }
+        }
+
+        // 3) AppGlobals.getInitialApplication
+        if (ctx == null) {
+            try {
+                Class<?> agCls = Class.forName("android.app.AppGlobals");
+                ctx = (Context) agCls.getMethod("getInitialApplication").invoke(null);
+                log("ctx via AppGlobals=" + ctx);
+            } catch (Throwable t) {
+                log("AppGlobals failed: " + t);
+            }
+        }
+
+        if (ctx == null) throw new RuntimeException("no Context");
+        return ctx;
     }
 
     private static void startAudioAsync(String path) {
@@ -85,40 +180,48 @@ public class FloatingWindow {
             log("audio prepareAsync called: " + path);
         } catch (Throwable t) {
             log("audio setup failed: " + t);
-            try (PrintWriter pw = new PrintWriter(new FileOutputStream(ERR_FILE, true))) {
-                t.printStackTrace(pw);
-            } catch (Throwable ignored) {}
+            logErr(t);
         }
     }
 
-    private static int dp(Context ctx, float v) {
-        return Math.round(TypedValue.applyDimension(
-                TypedValue.COMPLEX_UNIT_DIP, v,
-                ctx.getResources().getDisplayMetrics()));
+    public static void main(String[] args) {
+        try {
+            runMain();
+        } catch (Throwable t) {
+            logErr(t);
+            log("FATAL in runMain: " + t);
+            System.exit(1);
+        }
     }
 
-    public static void main(String[] args) throws Exception {
-
-        Thread.setDefaultUncaughtExceptionHandler((t, e) -> {
-            try (PrintWriter pw = new PrintWriter(new FileOutputStream(ERR_FILE, true))) {
-                pw.println("=== Exception in " + t.getName() + " ===");
-                e.printStackTrace(pw);
-            } catch (Throwable ignored) {}
-        });
+    private static void runMain() throws Exception {
+        Thread.setDefaultUncaughtExceptionHandler((t, e) -> logErr(e));
 
         log("main enter pid=" + android.os.Process.myPid()
-                + " uid=" + android.os.Process.myUid());
+                + " uid=" + android.os.Process.myUid()
+                + " version=" + VERSION);
 
         setOomAdj();
-        Looper.prepareMainLooper();
 
-        Class<?> atCls = Class.forName("android.app.ActivityThread");
-        Object at = atCls.getMethod("currentActivityThread").invoke(null);
-        final Context ctx = (Context) atCls.getMethod("getSystemContext").invoke(at);
+        log("check Looper...");
+        if (Looper.getMainLooper() == null) {
+            log("calling prepareMainLooper()");
+            Looper.prepareMainLooper();
+            log("prepareMainLooper done");
+        } else {
+            log("main looper already exists");
+        }
+
+        log("obtaining system context...");
+        final Context ctx = obtainSystemContext();
+        log("got ctx=" + ctx);
+
         final WindowManager wm =
                 (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
+        log("wm=" + wm);
+        if (wm == null) throw new RuntimeException("WindowManager is null");
 
-        // ===== 根容器 =====
+        // ===== UI 构建 =====
         final LinearLayout root = new LinearLayout(ctx);
         root.setOrientation(LinearLayout.VERTICAL);
 
@@ -129,7 +232,6 @@ public class FloatingWindow {
         root.setBackground(rootBg);
         root.setClipToOutline(true);
 
-        // ===== 标题栏 =====
         LinearLayout titleBar = new LinearLayout(ctx);
         titleBar.setOrientation(LinearLayout.HORIZONTAL);
         titleBar.setGravity(Gravity.CENTER_VERTICAL);
@@ -186,6 +288,7 @@ public class FloatingWindow {
 
         close.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) {
+                log("close clicked");
                 try { if (sAudioPlayer != null) sAudioPlayer.release(); } catch (Throwable ignored) {}
                 try { if (sAudioFis != null) sAudioFis.close(); } catch (Throwable ignored) {}
                 try { wm.removeView(root); } catch (Throwable ignored) {}
@@ -196,13 +299,12 @@ public class FloatingWindow {
         root.addView(titleBar, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(ctx, 30)));
 
-        // ===== 内容区 =====
         LinearLayout content = new LinearLayout(ctx);
         content.setOrientation(LinearLayout.VERTICAL);
         content.setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 12));
 
         TextView status = new TextView(ctx);
-        status.setText("● 运行中");
+        status.setText("● 运行中  v=" + VERSION);
         status.setTextColor(COL_ACCENT);
         status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         content.addView(status);
@@ -236,7 +338,7 @@ public class FloatingWindow {
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // ===== 加入 WindowManager =====
+        log("building LayoutParams...");
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 dp(ctx, 190),
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -253,17 +355,30 @@ public class FloatingWindow {
             f.set(lp, "Neko安全清理");
         } catch (Throwable ignored) {}
 
-        log("about to addView");
+        log("about to addView with type=2006");
         try {
             wm.addView(root, lp);
-            log("addView ok");
+            log("addView ok (type 2006)");
         } catch (Throwable t) {
-            log("addView FAILED: " + t);
-            t.printStackTrace();
-            throw t;
+            log("addView 2006 failed: " + t);
+            logErr(t);
+
+            WindowManager.LayoutParams lp2 = new WindowManager.LayoutParams(
+                    dp(ctx, 190),
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    2038,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                    PixelFormat.TRANSLUCENT);
+            lp2.gravity = Gravity.TOP | Gravity.START;
+            lp2.x = 100;
+            lp2.y = 150;
+
+            log("about to addView with type=2038");
+            wm.addView(root, lp2);
+            log("addView ok (type 2038)");
         }
 
-        // 启动循环音频（异步，不阻塞主线程）
         startAudioAsync(AUDIO_PATH);
 
         log("entering Looper.loop()");

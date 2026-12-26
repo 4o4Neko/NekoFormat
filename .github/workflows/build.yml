@@ -1,0 +1,49 @@
+name: Build floating window
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install build-tools & platform
+        run: |
+          yes | sdkmanager "build-tools;34.0.0" "platforms;android-34" > /dev/null
+
+      - name: Compile Java -> dex
+        run: |
+          mkdir -p classes
+          javac -source 8 -target 8 -d classes java/com/example/*.java
+          $ANDROID_HOME/build-tools/34.0.0/d8 \
+            --lib $ANDROID_HOME/platforms/android-34/android.jar \
+            --output . classes/com/example/*.class
+          ls -la classes.dex
+
+      - name: Pack dex into self-extracting sh
+        run: |
+          DEX_B64=$(base64 -w0 classes.dex)
+          {
+            echo '#!/system/bin/sh'
+            echo 'set -e'
+            echo 'WORK=/data/local/tmp/floating_window'
+            echo 'mkdir -p $WORK'
+            echo 'cd $WORK'
+            echo "DEX='$DEX_B64'"
+            echo 'echo "$DEX" | base64 -d > classes.dex'
+            echo 'CLASSPATH=$WORK/classes.dex app_process /system/bin com.example.FloatingWindow'
+          } > floating_window.sh
+          chmod +x floating_window.sh
+          ls -la floating_window.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: floating_window_sh
+          path: floating_window.sh

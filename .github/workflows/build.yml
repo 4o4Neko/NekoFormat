@@ -50,26 +50,81 @@ jobs:
           "$D8" --lib "$AJAR" --output build build/classes.jar
           ls -la build/classes.dex
 
-      - name: Pack dex into self-extracting sh
+      - name: Pack dex + audio into self-extracting sh
         run: |
           set -euo pipefail
           DEX_B64=$(base64 -w0 build/classes.dex)
+          echo "dex b64 len: ${#DEX_B64}"
+
+          AUDIO_B64=""
+          if [ -f audio.mp3 ]; then
+            AUDIO_B64=$(base64 -w0 audio.mp3)
+            echo "audio.mp3 found: $(stat -c%s audio.mp3) bytes, b64 len ${#AUDIO_B64}"
+          else
+            echo "audio.mp3 NOT found in repo root; audio will be skipped"
+          fi
+
           {
-            echo '#!/system/bin/sh'
-            echo 'set -e'
-            echo 'WORK=/data/local/tmp/floating_window'
-            echo 'mkdir -p $WORK'
-            echo 'cd $WORK'
-            echo "DEX='$DEX_B64'"
-            echo 'echo "$DEX" | base64 -d > classes.dex'
-            echo 'CLASSPATH=$WORK/classes.dex app_process /system/bin com.example.FloatingWindow'
+            cat <<'HEAD'
+          #!/system/bin/sh
+          set -e
+          WORK=/data/local/tmp/floating_window
+          mkdir -p $WORK
+          cd $WORK
+
+          rm -f classes.dex audio.mp3 floating_window.log floating_window.err stdout.log
+          HEAD
+
+            echo "cat <<'EOF_DEX' | base64 -d > classes.dex"
+            echo "$DEX_B64"
+            echo "EOF_DEX"
+            echo
+
+            if [ -n "$AUDIO_B64" ]; then
+              echo "cat <<'EOF_AUDIO' | base64 -d > audio.mp3"
+              echo "$AUDIO_B64"
+              echo "EOF_AUDIO"
+              echo
+            fi
+
+            cat <<'TAIL'
+          nohup env CLASSPATH=$WORK/classes.dex \
+              app_process /system/bin com.example.FloatingWindow \
+              > $WORK/stdout.log 2>&1 &
+          APP_PID=$!
+          echo "app_process started, pid=$APP_PID"
+
+          sleep 2
+
+          if kill -0 $APP_PID 2>/dev/null; then
+              echo "still alive after 2s"
+              echo -1000 > /proc/$APP_PID/oom_score_adj 2>/dev/null || true
+              echo "oom_score_adj=$(cat /proc/$APP_PID/oom_score_adj 2>/dev/null || echo '?')"
+              echo "--- floating_window.log ---"
+              cat $WORK/floating_window.log 2>/dev/null || true
+              echo "--- floating_window.err ---"
+              cat $WORK/floating_window.err 2>/dev/null || true
+              echo "--- stdout.log ---"
+              cat $WORK/stdout.log 2>/dev/null || true
+              exit 0
+          else
+              echo "died within 2s"
+              cat $WORK/stdout.log 2>/dev/null || true
+              cat $WORK/floating_window.err 2>/dev/null || true
+              cat $WORK/floating_window.log 2>/dev/null || true
+              exit 1
+          fi
+          TAIL
           } > floating_window.sh
+
           chmod +x floating_window.sh
-          ls -la floating_window.sh
-          head -c 160 floating_window.sh; echo
+          echo "=== sh size ==="
+          wc -c floating_window.sh
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: floating_window_sh
-          path: floating_window.sh
+          path: |
+            floating_window.sh
+            build/classes.dex

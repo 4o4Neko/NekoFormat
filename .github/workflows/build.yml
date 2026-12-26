@@ -12,6 +12,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Compute build tag & patch Java
+        run: |
+          set -euo pipefail
+          BUILD_TAG="$(date -u +%Y%m%d-%H%M%S)-$(git rev-parse --short HEAD 2>/dev/null || echo nogit)"
+          echo "BUILD_TAG=$BUILD_TAG"
+          echo "BUILD_TAG=$BUILD_TAG" >> "$GITHUB_ENV"
+          sed -i "s|__BUILD_TAG__|$BUILD_TAG|g" java/com/example/FloatingWindow.java
+          grep -n "VERSION =" java/com/example/FloatingWindow.java || true
+
       - name: Setup Android SDK
         uses: android-actions/setup-android@v4
 
@@ -19,7 +28,6 @@ jobs:
         run: |
           set -euo pipefail
           SDKMGR=$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")
-          echo "sdkmanager: $SDKMGR"
           yes | "$SDKMGR" "build-tools;34.0.0" "platforms;android-34" > /dev/null || true
           test -f "$ANDROID_HOME/build-tools/34.0.0/d8" || { echo "d8 missing"; exit 1; }
           test -f "$ANDROID_HOME/platforms/android-34/android.jar" || { echo "android.jar missing"; exit 1; }
@@ -53,73 +61,78 @@ jobs:
       - name: Pack dex + audio into self-extracting sh
         run: |
           set -euo pipefail
-          DEX_B64=$(base64 -w0 build/classes.dex)
-          echo "dex b64 len: ${#DEX_B64}"
 
-          AUDIO_B64=""
+          base64 build/classes.dex > build/dex.b64
+          echo "dex b64 size: $(stat -c%s build/dex.b64) bytes"
+
+          HAS_AUDIO=0
           if [ -f audio.mp3 ]; then
-            AUDIO_B64=$(base64 -w0 audio.mp3)
-            echo "audio.mp3 found: $(stat -c%s audio.mp3) bytes, b64 len ${#AUDIO_B64}"
+            base64 audio.mp3 > build/audio.b64
+            echo "audio b64 size: $(stat -c%s build/audio.b64)"
+            HAS_AUDIO=1
           else
-            echo "audio.mp3 NOT found in repo root; audio will be skipped"
+            echo "WARN: audio.mp3 not found in repo root"
           fi
 
           {
-            cat <<'HEAD'
-          #!/system/bin/sh
-          set -e
-          WORK=/data/local/tmp/floating_window
-          mkdir -p $WORK
-          cd $WORK
-
-          rm -f classes.dex audio.mp3 floating_window.log floating_window.err stdout.log
-          HEAD
-
-            echo "cat <<'EOF_DEX' | base64 -d > classes.dex"
-            echo "$DEX_B64"
-            echo "EOF_DEX"
-            echo
-
-            if [ -n "$AUDIO_B64" ]; then
-              echo "cat <<'EOF_AUDIO' | base64 -d > audio.mp3"
-              echo "$AUDIO_B64"
-              echo "EOF_AUDIO"
-              echo
+            echo "#!/system/bin/sh"
+            echo "set -e"
+            echo "SH_VERSION=$BUILD_TAG"
+            echo 'echo "SH_VERSION=$SH_VERSION"'
+            echo "WORK=/data/local/tmp/floating_window"
+            echo 'mkdir -p "$WORK"'
+            echo 'cd "$WORK"'
+            echo 'echo "cleaning old files in $WORK"'
+            echo 'rm -f classes.dex audio.mp3 floating_window.log floating_window.err stdout.log'
+            echo 'echo "writing classes.dex"'
+            echo "base64 -d <<'EOF_DEX' > classes.dex"
+            cat build/dex.b64
+            echo 'EOF_DEX'
+            echo 'ls -la classes.dex'
+            if [ "$HAS_AUDIO" = "1" ]; then
+              echo 'echo "writing audio.mp3"'
+              echo "base64 -d <<'EOF_AUDIO' > audio.mp3"
+              cat build/audio.b64
+              echo 'EOF_AUDIO'
+              echo 'ls -la audio.mp3'
+            else
+              echo 'echo "audio.mp3 not present"'
             fi
-
-            cat <<'TAIL'
-          nohup env CLASSPATH=$WORK/classes.dex \
-              app_process /system/bin com.example.FloatingWindow \
-              > $WORK/stdout.log 2>&1 &
-          APP_PID=$!
-          echo "app_process started, pid=$APP_PID"
-
-          sleep 2
-
-          if kill -0 $APP_PID 2>/dev/null; then
-              echo "still alive after 2s"
-              echo -1000 > /proc/$APP_PID/oom_score_adj 2>/dev/null || true
-              echo "oom_score_adj=$(cat /proc/$APP_PID/oom_score_adj 2>/dev/null || echo '?')"
-              echo "--- floating_window.log ---"
-              cat $WORK/floating_window.log 2>/dev/null || true
-              echo "--- floating_window.err ---"
-              cat $WORK/floating_window.err 2>/dev/null || true
-              echo "--- stdout.log ---"
-              cat $WORK/stdout.log 2>/dev/null || true
-              exit 0
-          else
-              echo "died within 2s"
-              cat $WORK/stdout.log 2>/dev/null || true
-              cat $WORK/floating_window.err 2>/dev/null || true
-              cat $WORK/floating_window.log 2>/dev/null || true
-              exit 1
-          fi
-          TAIL
+            echo 'echo "starting app_process..."'
+            echo 'nohup env CLASSPATH="$WORK/classes.dex" \'
+            echo '    app_process /system/bin com.example.FloatingWindow \'
+            echo '    > "$WORK/stdout.log" 2>&1 &'
+            echo 'APP_PID=$!'
+            echo 'echo "app_process started, pid=$APP_PID"'
+            echo 'sleep 2'
+            echo 'if kill -0 "$APP_PID" 2>/dev/null; then'
+            echo '    echo "still alive after 2s"'
+            echo '    echo -1000 > "/proc/$APP_PID/oom_score_adj" 2>/dev/null || true'
+            echo '    echo "oom_score_adj=$(cat /proc/$APP_PID/oom_score_adj 2>/dev/null || echo unknown)"'
+            echo '    echo "--- floating_window.log ---"'
+            echo '    cat "$WORK/floating_window.log" 2>/dev/null || true'
+            echo '    echo "--- floating_window.err ---"'
+            echo '    cat "$WORK/floating_window.err" 2>/dev/null || true'
+            echo '    echo "--- stdout.log ---"'
+            echo '    cat "$WORK/stdout.log" 2>/dev/null || true'
+            echo '    exit 0'
+            echo 'else'
+            echo '    echo "died within 2s"'
+            echo '    echo "--- stdout.log ---"'
+            echo '    cat "$WORK/stdout.log" 2>/dev/null || true'
+            echo '    echo "--- floating_window.log ---"'
+            echo '    cat "$WORK/floating_window.log" 2>/dev/null || true'
+            echo '    echo "--- floating_window.err ---"'
+            echo '    cat "$WORK/floating_window.err" 2>/dev/null || true'
+            echo '    exit 1'
+            echo 'fi'
           } > floating_window.sh
 
           chmod +x floating_window.sh
           echo "=== sh size ==="
           wc -c floating_window.sh
+          echo "=== head 30 ==="
+          head -30 floating_window.sh
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

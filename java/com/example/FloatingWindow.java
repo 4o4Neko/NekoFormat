@@ -81,204 +81,51 @@ public class FloatingWindow {
         }
     }
 
-    /** 暴力枚举小米 ROM 上 FontSymbolUtils 可能读取的 Settings key 组合。 */
-    private static Set<String> bruteForceKeys() {
-        Set<String> keys = new HashSet<String>();
-        String[] prefixes = {
-            "", "miui_", "font_", "symbol_",
-            "miui_font_", "miui_symbol_", "system_"
-        };
-        String[] middles = {
-            "symbol_engine", "font_symbol_engine", "font_symbol",
-            "symbol", "engine", "symbol_font_engine",
-            "symbol_engine_switch", "font_switch", "symbol_switch",
-            "font_engine", "font_engine_switch",
-            "miui_engine", "miui_symbol", "miui_font"
-        };
-        String[] suffixes = {
-            "", "_enable", "_enabled", "_switch", "_state", "_support",
-            "_supported", "_disable", "_disabled", "_flag",
-            "_enable_flag", "_enabled_flag", "_supported_flag",
-            "_key", "_value", "_config", "_setting", "_is_enabled",
-            "_on", "_off", "_status"
-        };
-        for (String p : prefixes) {
-            for (String m : middles) {
-                for (String s : suffixes) {
-                    keys.add(p + m + s);
-                }
-            }
-        }
-        // 点分隔变体
-        keys.add("miui.symbol.engine");
-        keys.add("miui.symbol.engine.enable");
-        keys.add("font.symbol.engine");
-        keys.add("font.symbol.engine.enable");
-        keys.add("symbol.engine");
-        keys.add("symbol.engine.enable");
-        // 已知常见 key
-        keys.add("symbol_engine_supported");
-        keys.add("symbol_engine_enabled");
-        keys.add("font_symbol_engine_supported");
-        keys.add("font_symbol_engine_enabled");
-        return keys;
-    }
-
-    private static Class<?> findGenerationTrackerClass(Class<?> cacheCls) {
-        for (Class<?> c : cacheCls.getDeclaredClasses()) {
-            if (c.getSimpleName().equals("GenerationTracker")) return c;
-        }
-        return null;
-    }
-
-    private static Object getOrCreateUserHandle0() {
+    /**
+     * 关键 hack：给 FontSymbolSetting.instance 塞一个"空壳实例"。
+     * View.<init> 里 FontSymbolSetting.updateSymbolEngineSwitch 若看到
+     * instance != null 就会提前 return，不再去读 Settings.Global → 不再触发
+     * ContentProvider → 不再抛 SecurityException。
+     */
+    private static void hackFontSymbolSetting() {
         try {
-            Class<?> uhCls = Class.forName("android.os.UserHandle");
-            try {
-                Method of = uhCls.getMethod("of", int.class);
-                return of.invoke(null, 0);
-            } catch (Throwable t) {
-                Constructor<?> c = uhCls.getDeclaredConstructor(int.class);
-                c.setAccessible(true);
-                return c.newInstance(0);
-            }
-        } catch (Throwable t) {
-            log("UserHandle(0) creation failed: " + t);
-            return null;
-        }
-    }
+            Class<?> fssCls = Class.forName(
+                "android.graphics.text.fontsymbol.FontSymbolSetting");
+            Field instField = fssCls.getDeclaredField("instance");
+            instField.setAccessible(true);
+            Object inst = instField.get(null);
+            log("FontSymbolSetting.instance before=" + inst);
 
-    private static void hackSettingsCache(String settingsClassName, Set<String> extraKeys) {
-        try {
-            Class<?> cls = Class.forName(settingsClassName);
-            Field nvcField = cls.getDeclaredField("sNameValueCache");
-            nvcField.setAccessible(true);
-            Object cache = nvcField.get(null);
-            if (cache == null) {
-                log("hack " + settingsClassName + ": sNameValueCache is null");
-                return;
-            }
-            Class<?> cacheCls = cache.getClass();
-
-            // 1) tracker：读/建 tracker，保证 mGeneration 不为 -1
-            Class<?> gtCls = findGenerationTrackerClass(cacheCls);
-            int trackerGenValue = 0;
-
-            if (gtCls == null) {
-                log("hack " + settingsClassName + ": GenerationTracker inner class not found");
+            if (inst == null) {
+                // 用 Unsafe.allocateInstance 造空白实例，绕开构造函数
+                // （构造函数里可能也会读 Settings）
+                Class<?> unsafeCls = Class.forName("sun.misc.Unsafe");
+                Field theUnsafe = unsafeCls.getDeclaredField("theUnsafe");
+                theUnsafe.setAccessible(true);
+                Object unsafe = theUnsafe.get(null);
+                Method allocateInstance = unsafeCls.getMethod(
+                    "allocateInstance", Class.class);
+                Object fake = allocateInstance.invoke(unsafe, fssCls);
+                log("allocated fake FontSymbolSetting=" + fake);
+                instField.set(null, fake);
+                log("set FontSymbolSetting.instance=fake OK");
             } else {
-                Object userHandle0 = getOrCreateUserHandle0();
-                Field trackersField = cacheCls.getDeclaredField("mGenerationTrackers");
-                trackersField.setAccessible(true);
-                Object trackers = trackersField.get(cache);
-                if (trackers == null) {
-                    trackers = Class.forName("android.util.ArrayMap").newInstance();
-                    trackersField.set(cache, trackers);
-                }
-
-                // 尝试 UserHandle 和 Integer 两种 key
-                Object tracker = null;
-                Object trackerKey = null;
-                Method tGet = trackers.getClass().getMethod("get", Object.class);
-
-                if (userHandle0 != null) {
-                    tracker = tGet.invoke(trackers, userHandle0);
-                    if (tracker != null) trackerKey = userHandle0;
-                }
-                if (tracker == null) {
-                    tracker = tGet.invoke(trackers, Integer.valueOf(0));
-                    if (tracker != null) trackerKey = Integer.valueOf(0);
-                }
-
-                Field genField = gtCls.getDeclaredField("mGeneration");
-                genField.setAccessible(true);
-
-                if (tracker != null) {
-                    try {
-                        trackerGenValue = genField.getInt(tracker);
-                        log("hack " + settingsClassName + ": existing tracker.mGeneration=" + trackerGenValue);
-                        if (trackerGenValue == -1) {
-                            genField.setInt(tracker, 0);
-                            trackerGenValue = 0;
-                            log("  forced tracker.mGeneration=0");
-                        }
-                    } catch (Throwable t) {
-                        log("  read/set mGeneration failed: " + t);
-                        trackerGenValue = 0;
-                    }
-                } else {
-                    for (Constructor<?> c : gtCls.getDeclaredConstructors()) {
-                        if (c.getParameterCount() == 1 && c.getParameterTypes()[0] == int.class) {
-                            c.setAccessible(true);
-                            tracker = c.newInstance(0);
-                            log("hack " + settingsClassName + ": created tracker=" + tracker);
-                            break;
-                        }
-                    }
-                    if (tracker != null) {
-                        genField.setInt(tracker, 0);
-                        trackerGenValue = 0;
-                        trackerKey = userHandle0 != null ? userHandle0 : Integer.valueOf(0);
-                        log("  initialized tracker.mGeneration=0");
-                    }
-                }
-
-                if (tracker != null && trackerKey != null) {
-                    Method put = trackers.getClass().getMethod("put", Object.class, Object.class);
-                    put.invoke(trackers, trackerKey, tracker);
-                    log("  put tracker into trackers, key=" + trackerKey + ", mGeneration=" + trackerGenValue);
-                }
+                log("FontSymbolSetting.instance already non-null, skip");
             }
-
-            // 2) mValues：put GENERATION + 所有 key = "0"
-            Field valuesField = cacheCls.getDeclaredField("mValues");
-            valuesField.setAccessible(true);
-            Object values = valuesField.get(cache);
-            if (values == null) {
-                log("hack " + settingsClassName + ": mValues is null (unexpected)");
-                return;
-            }
-            Method mPut = values.getClass().getMethod("put", Object.class, Object.class);
-
-            mPut.invoke(values, "GENERATION", String.valueOf(trackerGenValue));
-
-            int count = 0;
-            for (String k : extraKeys) {
-                mPut.invoke(values, k, "0");
-                count++;
-            }
-            log("hack " + settingsClassName + ": put GENERATION=" + trackerGenValue
-                    + " + " + count + " keys into mValues");
-
         } catch (Throwable t) {
-            log("hack " + settingsClassName + " failed: " + t);
+            log("hackFontSymbolSetting failed: " + t);
             logErr(t);
         }
     }
 
-    private static void hackAllSettings(Set<String> extraKeys) {
-        log("hackAllSettings: extraKeys=" + extraKeys.size());
-        hackSettingsCache("android.provider.Settings$Global", extraKeys);
-        hackSettingsCache("android.provider.Settings$System", extraKeys);
-        hackSettingsCache("android.provider.Settings$Secure", extraKeys);
-    }
-
-    private static void dumpSymbolEngineClasses() {
-        String[] classNames = {
-            "android.graphics.text.fontsymbol.utils.FontSymbolUtils",
-            "android.graphics.text.fontsymbol.FontSymbolSetting",
-        };
-        for (String clsName : classNames) {
-            try {
-                Class<?> cls = Class.forName(clsName);
-                Field[] fields = cls.getDeclaredFields();
-                log("dump " + clsName + ": " + fields.length + " fields");
-                for (Field f : fields) {
-                    log("  " + f.getName() + " : " + f.getType().getSimpleName());
-                }
-            } catch (Throwable t) {
-                log("dump " + clsName + " failed: " + t);
-            }
+    /** hack 后立刻构造一个 View 测试是否还会触发 SecurityException。 */
+    private static void testViewConstruction(Context ctx) {
+        try {
+            new TextView(ctx);
+            log("View construction test OK (FontSymbolSetting hack works)");
+        } catch (Throwable t) {
+            log("View construction test FAILED: " + t);
+            logErr(t);
         }
     }
 
@@ -310,7 +157,8 @@ public class FloatingWindow {
         if (ctx == null) {
             try {
                 Class<?> ciCls = Class.forName("android.app.ContextImpl");
-                ctx = (Context) ciCls.getMethod("createSystemContext", atCls).invoke(null, at);
+                ctx = (Context) ciCls.getMethod("createSystemContext", atCls)
+                        .invoke(null, at);
                 log("ctx via createSystemContext=" + ctx);
             } catch (Throwable t) {
                 log("createSystemContext failed: " + t);
@@ -382,33 +230,15 @@ public class FloatingWindow {
         final Context ctx = obtainSystemContext();
         log("got ctx=" + ctx);
 
-        log("dumping FontSymbolUtils...");
-        dumpSymbolEngineClasses();
+        // ★★★ 关键：在任何 View 构造之前，先把 FontSymbolSetting 短路 ★★★
+        log("hacking FontSymbolSetting...");
+        hackFontSymbolSetting();
 
-        Set<String> keys = bruteForceKeys();
-        log("bruteForceKeys: " + keys.size() + " keys");
+        // 验证 hack 是否生效：尝试构造一个 View
+        log("testing View construction...");
+        testViewConstruction(ctx);
 
-        log("hacking Settings cache...");
-        hackAllSettings(keys);
-
-        // 验证 1：GENERATION 是否命中 cache（唯一硬指标，0 = cache 生效）
-        try {
-            int gen = android.provider.Settings.Global.getInt(
-                    ctx.getContentResolver(), "GENERATION", -1);
-            log("VERIFY getInt('GENERATION') = " + gen + " (0 = cache 生效)");
-        } catch (Throwable t) {
-            log("VERIFY getInt('GENERATION') FAILED: " + t);
-        }
-
-        // 验证 2：猜测的某个 key
-        try {
-            int test = android.provider.Settings.Global.getInt(
-                    ctx.getContentResolver(), "miui_symbol_engine_enable", -1);
-            log("VERIFY getInt('miui_symbol_engine_enable') = " + test);
-        } catch (Throwable t) {
-            log("VERIFY getInt('miui_symbol_engine_enable') FAILED: " + t);
-        }
-
+        // 如果上面通过了，说明 hack 生效，可以继续
         final WindowManager wm =
                 (WindowManager) ctx.getSystemService(Context.WINDOW_SERVICE);
         log("wm=" + wm);
